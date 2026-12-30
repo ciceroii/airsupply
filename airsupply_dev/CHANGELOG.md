@@ -1,3 +1,7 @@
+## 0.9.0-dev.4
+
+- Add interactive historical dashboard with date range, aggregation and nightly drill-down, streamed full/range CSV exports, and durable archive MQTT sensors.
+
 ## 0.9.0-dev.3
 
 - Retain nightly summaries indefinitely, migrate previous raw capture into private deduplicated SQLite history, page historical samples/events, and scale long-download deadlines.

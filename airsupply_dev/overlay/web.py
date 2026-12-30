@@ -15,7 +15,7 @@ import sqlite3
 
 from aiohttp import web
 
-from . import api, export, nightly, store, views
+from . import api, archive_view, export, nightly, store, views
 from .controller import Busy
 
 log = logging.getLogger("airsupply.web")
@@ -222,6 +222,93 @@ async def archived_detail(request):
         return web.json_response({"error": "Detailed archive unavailable"}, status=503, headers=NO_STORE)
     return web.json_response(result, headers=NO_STORE)
 
+def _archive_target(request):
+    ctl = request.app["ctl"]
+    address = (request.query.get("address") or ctl.selected or "").strip().upper()
+    if not address or not any(m["address"] == address for m in ctl.machines()):
+        return ctl, None
+    return ctl, address
+
+
+async def archive_page(request):
+    return web.Response(text=archive_view.HTML, content_type="text/html", headers=NO_STORE)
+
+
+async def archive_overview(request):
+    ctl, address = _archive_target(request)
+    if not address:
+        return web.json_response({"error": "No machine selected or found"}, status=404, headers=NO_STORE)
+    try:
+        result = archive_view.overview(ctl.nightly_archive.rows(address), request.query.get("start"),
+                                       request.query.get("end"), request.query.get("group", "night"))
+    except (ValueError, OverflowError) as err:
+        return web.json_response({"error": str(err)}, status=400, headers=NO_STORE)
+    result["timezone"] = ctl.history_zone.key
+    result["last_successful_sync"] = (ctl.nightly_archive.latest(address) or {}).get("at_iso")
+    return web.json_response(result, headers=NO_STORE)
+
+
+async def archive_night(request):
+    ctl, address = _archive_target(request)
+    if not address:
+        return web.json_response({"error": "No machine selected or found"}, status=404, headers=NO_STORE)
+    try:
+        day = request.query.get("date")
+        if not day:
+            raise ValueError("Date is required")
+        result = archive_view.night_detail(ctl.nightly_archive, address, day)
+    except (ValueError, OverflowError) as err:
+        return web.json_response({"error": str(err)}, status=400, headers=NO_STORE)
+    except (OSError, sqlite3.Error):
+        return web.json_response({"error": "Detailed archive unavailable"}, status=503, headers=NO_STORE)
+    if result is None:
+        return web.json_response({"error": "No complete nightly record for this date"}, status=404, headers=NO_STORE)
+    return web.json_response(result, headers=NO_STORE)
+
+
+async def archive_csv(request):
+    ctl, address = _archive_target(request)
+    if not address:
+        return web.json_response({"error": "No machine selected or found"}, status=404, headers=NO_STORE)
+    fmt = request.query.get("format", "nightly")
+    try:
+        start, end = request.query.get("start"), request.query.get("end")
+        rows = archive_view.select_rows(ctl.nightly_archive.rows(address), start, end)
+        if fmt == "nightly":
+            lines = archive_view.nightly_csv(rows)
+        elif fmt == "detail":
+            details = ctl.nightly_archive.details
+            if details is None:
+                return web.json_response({"error": "Detailed archive unavailable"}, status=503, headers=NO_STORE)
+            lo = nightly.bounds(archive_view.date_arg(start), ctl.history_zone)[0] if start else None
+            hi = nightly.bounds(archive_view.date_arg(end), ctl.history_zone)[1] if end else None
+            lines = archive_view.detail_csv(details, address, lo, hi)
+        else:
+            raise ValueError("Format must be nightly or detail")
+    except (ValueError, OverflowError) as err:
+        return web.json_response({"error": str(err)}, status=400, headers=NO_STORE)
+    response = web.StreamResponse(headers={**NO_STORE, "Content-Type": "text/csv; charset=utf-8",
+                                           "Content-Disposition": f'attachment; filename="airsupply-{fmt}-archive.csv"'})
+    await response.prepare(request)
+    # Send blocks rather than individual rows. Yield control between blocks.
+    buffer = []
+    try:
+        for line in lines:
+            buffer.append(line)
+            if len(buffer) >= 1000:
+                await response.write("".join(buffer).encode())
+                buffer.clear()
+                await asyncio.sleep(0)
+        if buffer:
+            await response.write("".join(buffer).encode())
+        await response.write_eof()
+    except (ConnectionError, asyncio.CancelledError):
+        raise
+    finally:
+        lines.close()
+    return response
+
+
 async def export_data(request):
     """Export logged waveforms and therapy data as EDF+ (OSCAR), CSV, or JSON."""
     ctl = request.app["ctl"]
@@ -392,6 +479,10 @@ def make_app(controller):
         web.get("/api/history", history),
         web.get("/api/nightly", nightly_history),
         web.get("/api/archive/detail", archived_detail),
+        web.get("/archive", archive_page),
+        web.get("/api/archive/overview", archive_overview),
+        web.get("/api/archive/night", archive_night),
+        web.get("/api/archive/export", archive_csv),
         web.get("/api/export", export_data),
         web.get("/api/stream", stream),
         web.post("/api/pair-client/start", pair_client_start),

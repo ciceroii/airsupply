@@ -240,6 +240,10 @@ class Controller:
             self.publisher.register_machine(address)
         self.publisher.start()
         await self.refresh_people()
+        # Publish durable nightly history even if the machine is not currently reachable.
+        for address in self._paired():
+            if self.nightly_archive.rows(address):
+                self._publish(address, connected=False)
         self._schedule_task = asyncio.create_task(self._schedule())
 
     async def refresh_people(self):
@@ -498,13 +502,7 @@ class Controller:
         logged = self.logged_data.get(address) or {}
         stream = self.streams.get(address) or {}
         summary = dict(logged.get("summary") or {})
-        rows = logged.get("nightly") or []
-        if rows:
-            last = rows[-1]
-            summary.update({"nightly_date": last["night_date"],
-                            "nightly_provisional": "provisional" if last["provisional"] else "closed",
-                            "nightly_usage_hours": round(last["usage_seconds"] / 3600, 3) if last["usage_seconds"] is not None else None,
-                            "nightly_recorded_events": last["recorded_event_count"]})
+        summary.update(self.nightly_archive.metrics(address))
         is_connected = (address in self.sessions) if connected is None else bool(connected)
         self.publisher.publish(
             address,

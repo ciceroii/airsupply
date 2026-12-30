@@ -14,9 +14,9 @@ RUN (python3 -c 'from zoneinfo import ZoneInfo; ZoneInfo("Pacific/Auckland")' ||
 COPY run.sh /run.sh
 RUN chmod a+x /run.sh
 
-ENV AIRSUPPLY_VERSION="0.9.0-dev.3"
+ENV AIRSUPPLY_VERSION="0.9.0-dev.4"
 LABEL org.opencontainers.image.title="AirSupply Development" \
       org.opencontainers.image.source="https://github.com/ciceroii/airsupply" \
-      org.opencontainers.image.version="0.9.0-dev.3" \
+      org.opencontainers.image.version="0.9.0-dev.4" \
       org.opencontainers.image.licenses="GPL-3.0-only AND AGPL-3.0-only"
 CMD ["/run.sh"]

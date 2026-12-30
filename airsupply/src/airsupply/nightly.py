@@ -314,6 +314,21 @@ class Archive:
     def coverage(self, address):
         return self.details.coverage(address) if self.details is not None else None
 
+    def metrics(self, address):
+        """Only publish durable archive summaries, never an unsaved live capture."""
+        rows = self.rows(address)
+        if not rows:
+            return {}
+        last = rows[-1]
+        latest = self.machines.get(address, {}).get("latest") or {}
+        return {"nightly_date": last["night_date"],
+                "nightly_provisional": "provisional" if last.get("provisional") else "closed",
+                "nightly_usage_hours": round(last["usage_seconds"] / 3600, 3) if last.get("usage_seconds") is not None else None,
+                "nightly_recorded_events": last.get("recorded_event_count"),
+                "nightly_session_count": last.get("session_count"),
+                "archive_night_count": len(rows),
+                "archive_last_sync": latest.get("at_iso")}
+
     def last_use(self, address):
         return self.machines.get(address, {}).get("last_use")
 

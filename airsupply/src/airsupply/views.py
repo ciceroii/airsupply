@@ -739,10 +739,11 @@ def _export_url(fmt, address=None):
 
 
 def _render_history_panel(history, logged_data, address=None):
+    archive_link = '<div class="row-btns"><a class="btn go" href="' + _e("archive?" + urlencode({"address": address}) if address else "archive") + '">Explore historical archive</a></div>'
     if not history and not logged_data:
-        return '<p class="note">No nightly history synced yet. Click <strong>Sync history</strong> above.</p>'
+        return archive_link + '<p class="note">No nightly history synced yet. Click <strong>Sync history</strong> above.</p>'
 
-    parts = []
+    parts = [archive_link]
     if logged_data:
         summary = logged_data.get("summary") or {}
         synced_at = logged_data.get("at_iso") or logged_data.get("at") or "—"
