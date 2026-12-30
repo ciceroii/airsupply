@@ -1,0 +1,34 @@
+name: AirSupply Development
+version: "0.9.0-dev.1"
+slug: airsupply_dev
+description: Isolated read-only AirMini history development build; MQTT publishing off by default.
+url: https://github.com/ciceroii/airsupply/tree/ha-dev/airsupply_dev
+arch:
+  - amd64
+  - aarch64
+init: false
+startup: services
+boot: manual
+ingress: true
+ingress_port: 8099
+panel_icon: mdi:air-filter
+panel_title: AirSupply Dev
+host_dbus: true
+homeassistant_api: true
+services:
+  - mqtt:want
+privileged:
+  - NET_ADMIN
+  - NET_RAW
+apparmor: true
+map:
+  - type: data
+    read_only: false
+options:
+  log_level: info
+  read_every_minutes: 15
+  publish_mqtt: false
+schema:
+  log_level: list(debug|info|warning|error)
+  read_every_minutes: int(5,1440)
+  publish_mqtt: bool

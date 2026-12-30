@@ -1,0 +1,23 @@
+name: AirSupply Development app build
+on:
+  push:
+    branches: [ha-dev]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build-amd64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify app overlay matches development source
+        run: |
+          set -eu
+          for module in controller export therapy views web; do
+            cmp "airsupply/src/airsupply/${module}.py" "airsupply_dev/overlay/${module}.py"
+          done
+          for test in test_logged_wire_format test_export; do
+            cmp "airsupply/tests/${test}.py" "airsupply_dev/tests/${test}.py"
+          done
+      - name: Build and run tests in upstream runtime
+        run: docker build --pull --build-arg BUILD_FROM=ghcr.io/ananthb/airsupply:v0.9.0 -t airsupply-dev:ci airsupply_dev

@@ -1,0 +1,5 @@
+# Use the same upstream native library and runtime as the installed v0.9.0.
+# The local Dockerfile overlays the tested Python modules only.
+build_from:
+  amd64: ghcr.io/ananthb/airsupply:v0.9.0
+  aarch64: ghcr.io/ananthb/airsupply:v0.9.0
