@@ -11,7 +11,7 @@ sections (`Activity`, machine switcher, other devices), and scroll positions.
 from html import escape
 from urllib.parse import urlencode
 
-from . import api
+from . import api, therapy
 
 CSS = """
   /* Light first, then the dark half. Home Assistant's ingress renders this in
@@ -756,8 +756,13 @@ def _render_history_panel(history, logged_data, address=None):
             {"label": "Chunks received", "value": summary.get("chunk_count", 0)},
             {"label": "Samples", "value": summary.get("sample_count", 0)},
             {"label": "25 Hz waveforms", "value": "yes" if summary.get("has_25hz") else "no"},
-            {"label": "Respiratory events", "value": summary.get("respiratory_events", 0)},
+            {"label": "Respiratory events", "value": summary["respiratory_events"] if summary.get("respiratory_events") is not None else "Unknown (not confirmed)"},
         ])
+        if summary.get("complete") is not None:
+            rows.append({"label": "Download completion", "value": "Confirmed" if summary["complete"] else "Not confirmed"})
+        for key, label in (("leak_raw_average", "Average leak (raw)"), ("leak_raw_max", "Peak leak (raw)"), ("pressure_raw_average", "Average pressure (raw)"), ("pressure_raw_max", "Peak pressure (raw)")):
+            if key in summary:
+                rows.append({"label": label, "value": f'{summary[key]} (unit unverified)'})
         for ev_name, count in sorted((summary.get("event_counts") or {}).items()):
             rows.append({"label": api.humanise(ev_name), "value": count})
         if "leak_average" in summary:
@@ -771,10 +776,14 @@ def _render_history_panel(history, logged_data, address=None):
         parts.append('<div class="subhead">Nightly logged data</div>')
         parts.append(_render_rows(rows))
 
+    nested = therapy.has_nested_logged_data((logged_data or {}).get("chunks"))
+    if nested:
+        parts.append('<p class="note">Timestamped records can be exported as CSV or JSON. EDF+ export is not yet supported for this record format.</p>')
     parts.append('<div class="subhead">Export</div>')
     parts.append(
         '<div class="row-btns" style="margin-top:8px">'
-        f'<a class="btn" href="{_e(_export_url("edf", address))}" download>Export EDF+ (OSCAR)</a>'
+        + (f'<a class="btn" href="{_e(_export_url("edf", address))}" download>Export EDF+ (OSCAR)</a>' if not nested else "")
+        +
         f'<a class="btn" href="{_e(_export_url("csv", address))}" download>Export CSV</a>'
         f'<a class="btn" href="{_e(_export_url("json", address))}" download>Export JSON</a>'
         "</div>"

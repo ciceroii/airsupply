@@ -7,7 +7,7 @@ import json
 import math
 import struct
 
-from . import entities
+from . import entities, therapy
 
 _EDF_DIG_MIN = -32768
 _EDF_DIG_MAX = 32767
@@ -183,6 +183,8 @@ def build_edf_export(
 ) -> bytes:
     """Build a valid EDF+ (continuous) binary export from logged data."""
     chunks = (logged_data or {}).get("chunks") or []
+    if therapy.has_nested_logged_data(chunks):
+        raise ValueError("EDF export of timestamped AirMini records is not implemented yet. Use CSV or JSON to preserve timestamps and gaps.")
     signals = extract_signals(chunks)
     start_dt = _parse_start_datetime(logged_data, reading)
 
@@ -355,6 +357,9 @@ def build_edf_export(
 def build_csv_export(logged_data: dict | None) -> str:
     """Build a CSV export covering all extracted numeric samples and events."""
     chunks = (logged_data or {}).get("chunks") or []
+    nested_records = [(record, nested) for record, nested in therapy.logged_records(chunks) if nested]
+    if nested_records:
+        return _build_timestamped_csv(chunks)
     signals = extract_signals(chunks)
 
     buf = io.StringIO()
@@ -376,6 +381,42 @@ def build_csv_export(logged_data: dict | None) -> str:
 
     return buf.getvalue()
 
+
+
+def _build_timestamped_csv(chunks):
+    """Preserve firmware signal IDs, exact times, raw values and event names.
+
+    Missing timestamps remain blank; values are not resampled or converted to
+    speculative physical units. The original JSON remains the lossless export.
+    """
+    buf = io.StringIO()
+    writer = csv.writer(buf, lineterminator="\n")
+    writer.writerow(["kind", "signal", "timestamp", "raw_value", "event", "interval_seconds"])
+    for record, _ in therapy.logged_records(chunks):
+        signal = record.get("dataId") or record.get("signal") or ""
+        periodic = therapy.periodic_values(record)
+        if periodic is not None:
+            start = therapy.parse_timestamp(periodic.get("startTime"))
+            interval = periodic.get("interval")
+            interval_ok = therapy.finite_number(interval) and interval > 0
+            values = periodic.get("values")
+            if not isinstance(values, list):
+                continue
+            for index, value in enumerate(values):
+                if not therapy.finite_number(value):
+                    continue
+                stamp = start + datetime.timedelta(seconds=index * interval) if start is not None and interval_ok else None
+                writer.writerow(["sample", signal, stamp.isoformat().replace("+00:00", "Z") if stamp else "", value, "", interval if interval_ok else ""])
+        elif isinstance(record.get("events"), list):
+            for event in record["events"]:
+                if isinstance(event, dict):
+                    writer.writerow(["event", signal, event.get("time") or "", "", event.get("event") or event.get("type") or event.get("name") or "", ""])
+                elif isinstance(event, str):
+                    writer.writerow(["event", signal, "", "", event, ""])
+        else:
+            for value in _extract_floats(therapy.record_items(record)):
+                writer.writerow(["sample", signal, "", value, "", ""])
+    return buf.getvalue()
 
 def build_json_export(
     machine: dict | None,

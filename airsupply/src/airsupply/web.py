@@ -204,7 +204,10 @@ async def export_data(request):
     }
 
     if fmt == "edf":
-        body = export.build_edf_export(machine_name, logged, reading=reading)
+        try:
+            body = export.build_edf_export(machine_name, logged, reading=reading)
+        except ValueError as err:
+            return web.json_response({"error": str(err)}, status=422, headers=NO_STORE)
         return web.Response(
             body=body,
             content_type="application/octet-stream",

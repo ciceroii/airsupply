@@ -4,6 +4,8 @@ Pure data: protocol signal names, defensive summarizers for `LoggedData`
 notification chunks, and sample extractors for `StreamData` notifications.
 """
 
+import datetime
+import math
 import time
 
 # Earliest timestamp accepted by AirMini firmware for full history.
@@ -75,82 +77,157 @@ def _numbers(values):
     return out
 
 
-def summarize_logged_data(chunks):
-    """Aggregate LoggedData notification payloads into a nightly summary.
+def recent_history_start(now=None, days=7):
+    """Bound routine syncs, while still accepting an explicit full-history date."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    return (now.astimezone(datetime.timezone.utc) - datetime.timedelta(days=days)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
-    Firmware notification shapes can nest entries under `params.data`,
-    `params.samples`, `params.events`, or directly under `params`. This parser
-    walks defensively so unknown or partial shapes degrade gracefully.
-    """
-    event_counts = {}
-    leaks = []
-    pressures_1m = []
-    pressures_25hz = []
-    sample_count = 0
-    has_25hz = False
 
+def logged_records(chunks):
+    """Yield (record, nested) for legacy and observed AirMini wire shapes."""
     for chunk in chunks or ():
         if not isinstance(chunk, dict):
             continue
         params = chunk.get("params") if isinstance(chunk.get("params"), dict) else chunk
-        data_id = str(params.get("dataId") or params.get("signal") or "")
+        data = params.get("data")
+        if not (params.get("dataId") or params.get("signal")) and isinstance(data, list):
+            for record in data:
+                if isinstance(record, dict) and (record.get("dataId") or record.get("signal")):
+                    yield record, True
+        else:
+            yield params, False
 
+
+def has_nested_logged_data(chunks):
+    return any(nested for _, nested in logged_records(chunks))
+
+
+def completed_signals(chunks):
+    return {str(record.get("dataId") or record.get("signal"))
+            for record, _ in logged_records(chunks)
+            if record.get("complete") is True and (record.get("dataId") or record.get("signal"))}
+
+
+def periodic_values(record):
+    """Return the raw periodic payload, retaining its original interval and times."""
+    periodic = record.get("periodic")
+    return periodic if isinstance(periodic, dict) else None
+
+
+def record_items(record):
+    periodic = periodic_values(record)
+    if periodic is not None:
+        return periodic.get("values")
+    for key in ("samples", "data", "events", "values", "records"):
+        if key in record:
+            return record[key]
+    return record.get("value")
+
+
+def parse_timestamp(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        stamp = datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+        return stamp if stamp.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def finite_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def summarize_logged_data(chunks, requested_signals=None):
+    """Report received data without inventing units, completeness, or AHI.
+
+    The observed firmware nests a signal ID, periodic samples and timestamped
+    events inside params.data. Each signal has its own completion marker. Flat
+    legacy records retain their existing summary keys for compatibility; nested
+    measurements remain explicitly raw until firmware units are verified.
+    """
+    chunks = chunks or ()
+    event_counts = {}
+    seen_events = set()
+    samples = {}
+    complete_ids = completed_signals(chunks)
+    seen_ids = set()
+    nested_signals = set()
+    event_records = 0
+    status_records = 0
+    has_25hz = False
+    for record, nested in logged_records(chunks):
+        data_id = str(record.get("dataId") or record.get("signal") or "")
+        if not data_id:
+            continue
+        seen_ids.add(data_id)
+        if nested:
+            nested_signals.add(data_id)
         if "Diagnostic25HzPeriodic" in data_id:
             has_25hz = True
-
-        # Collect nested items if present, otherwise inspect params itself.
-        items = None
-        for key in ("samples", "data", "events", "values", "records"):
-            if key in params:
-                items = params[key]
-                break
-
+        items = record_items(record)
         if "RespiratoryEvent" in data_id:
-            entries = items if isinstance(items, list) else ([params] if "event" in params else [])
+            entries = items if isinstance(items, list) else ([record] if "event" in record else [])
             for ev in entries:
-                if isinstance(ev, dict):
-                    kind = ev.get("event") or ev.get("type") or ev.get("name")
-                    if isinstance(kind, str) and kind:
-                        event_counts[kind] = event_counts.get(kind, 0) + 1
-                elif isinstance(ev, str) and ev:
-                    event_counts[ev] = event_counts.get(ev, 0) + 1
+                kind = (ev.get("event") or ev.get("type") or ev.get("name")) if isinstance(ev, dict) else ev
+                if not isinstance(kind, str) or not kind:
+                    continue
+                stamp = ev.get("time") if isinstance(ev, dict) else None
+                if nested and stamp:
+                    event_key = (data_id, kind, stamp)
+                    if event_key in seen_events:
+                        continue
+                    seen_events.add(event_key)
+                event_records += 1
+                if nested:
+                    # Count only known terminal events or canonical single events,
+                    # not starts, unknown markers, or unverified event durations.
+                    kind = kind[:-3] if kind.endswith("End") else kind
+                    if kind not in RESPIRATORY_EVENTS:
+                        continue
+                event_counts[kind] = event_counts.get(kind, 0) + 1
             continue
-
-        if "Leak" in data_id:
-            nums = _numbers(items if items is not None else params.get("value"))
-            leaks.extend(nums)
-            sample_count += len(nums)
+        if "TherapyStatusEvent" in data_id:
+            status_records += len(items) if isinstance(items, list) else 0
             continue
+        nums = [v for v in _numbers(items) if finite_number(v)]
+        if nums:
+            samples.setdefault(data_id, []).extend(nums)
 
-        if "BlowerPressure" in data_id:
-            nums = _numbers(items if items is not None else params.get("value"))
-            pressures_25hz.extend(nums)
-            sample_count += len(nums)
-            continue
-
-        if "Pressure" in data_id:
-            nums = _numbers(items if items is not None else params.get("value"))
-            pressures_1m.extend(nums)
-            sample_count += len(nums)
-            continue
-
-        if isinstance(items, list):
-            sample_count += len(items)
-
+    requested = set(requested_signals or ())
+    resp_ids = {sig for sig in seen_ids | requested if "RespiratoryEvent" in sig}
+    resp_complete = bool(resp_ids) and all(
+        sig in seen_ids and (sig not in nested_signals or sig in complete_ids)
+        for sig in resp_ids
+    )
     out = {
-        "chunk_count": len(chunks or ()),
-        "sample_count": sample_count,
+        "chunk_count": len(chunks),
+        "sample_count": sum(map(len, samples.values())),
+        "sample_counts": {sig: len(values) for sig, values in samples.items()},
         "has_25hz": has_25hz,
-        "respiratory_events": sum(event_counts.values()),
-        "event_counts": event_counts,
+        "respiratory_event_records": event_records,
+        "therapy_status_records": status_records,
+        "respiratory_events": sum(event_counts.values()) if resp_complete else None,
+        "event_counts": event_counts if resp_complete else {},
+        "completed_signals": sorted(complete_ids),
+        "missing_completion_signals": sorted(requested - complete_ids),
+        "complete": (requested <= complete_ids) if requested else None,
     }
-    if leaks:
-        out["leak_average"] = round(sum(leaks) / len(leaks), 2)
-        out["leak_max"] = round(max(leaks), 2)
-    pressures = pressures_1m or pressures_25hz
-    if pressures:
-        out["pressure_average"] = round(sum(pressures) / len(pressures), 2)
-        out["pressure_max"] = round(max(pressures), 2)
+    # Do not silently mix unverified physical units with existing HA entities.
+    for label, matches in (
+        ("leak", [sig for sig in samples if "Leak" in sig]),
+        ("pressure", [sig for sig in samples if "Pressure" in sig and "BlowerPressure" not in sig]
+                     or [sig for sig in samples if "BlowerPressure" in sig]),
+    ):
+        if not matches:
+            continue
+        vals = [value for sig in matches for value in samples[sig]]
+        if any(sig in nested_signals for sig in matches):
+            out[label + "_raw_average"] = round(sum(vals) / len(vals), 6)
+            out[label + "_raw_max"] = round(max(vals), 6)
+        else:
+            out[label + "_average"] = round(sum(vals) / len(vals), 2)
+            out[label + "_max"] = round(max(vals), 2)
     return out
 
 

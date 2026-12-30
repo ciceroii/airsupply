@@ -100,15 +100,23 @@ class Busy(Exception):
 class _LoggedCollector:
     """Collects asynchronous LoggedData notifications for one RPC batch."""
 
-    def __init__(self):
+    def __init__(self, expected_signals=()):
         self.chunks = []
+        self.expected_signals = set(expected_signals)
+        self.completed_signals = set()
         self._activity = asyncio.Event()
         self._done = asyncio.Event()
 
     def add(self, payload):
         self.chunks.append(payload)
         self._activity.set()
-        if therapy.is_stream_end(payload):
+        self.completed_signals.update(therapy.completed_signals([payload]))
+        params = payload.get("params", payload) if isinstance(payload, dict) else {}
+        global_end = therapy.is_stream_end(payload) and not (
+            isinstance(params, dict) and (params.get("dataId") or params.get("signal"))
+        )
+        all_completed = self.expected_signals and self.expected_signals <= self.completed_signals
+        if global_end or all_completed:
             self._done.set()
 
     async def wait(self, idle=LOGGED_DATA_IDLE_TIMEOUT, total=LOGGED_DATA_TOTAL_TIMEOUT):
@@ -480,12 +488,13 @@ class Controller:
 
         chunks = payload.get("logged_chunks")
         if isinstance(chunks, list) and chunks:
-            summary = therapy.summarize_logged_data(chunks)
+            signals = list(payload.get("signals") or therapy.NIGHTLY_SIGNALS)
+            summary = therapy.summarize_logged_data(chunks, requested_signals=signals)
             self.logged_data[address] = {
                 "at": at_local,
                 "at_iso": at_iso,
                 "from_iso": str(payload.get("from_iso") or therapy.TIME_EPOCH),
-                "signals": list(payload.get("signals") or therapy.NIGHTLY_SIGNALS),
+                "signals": signals,
                 "chunks": chunks,
                 "summary": summary,
             }
@@ -705,7 +714,7 @@ class Controller:
         target = (address or self.selected or "").upper()
         if not target:
             raise RuntimeError("No machine chosen.")
-        since = from_iso or therapy.TIME_EPOCH
+        since = from_iso or therapy.recent_history_start()
         sigs = tuple(signals) if signals else therapy.NIGHTLY_SIGNALS
         self._spawn("history", lambda: self._sync_history(target, since, sigs))
 
@@ -846,7 +855,7 @@ class Controller:
                 # 2. GetLoggedData in batches of <= MAX_SIGNALS_PER_REQUEST
                 all_chunks = []
                 for batch in therapy.batches(signals):
-                    collector = _LoggedCollector()
+                    collector = _LoggedCollector(batch)
                     self._logged_collectors[address] = collector
                     try:
                         await asyncio.wait_for(
@@ -860,7 +869,7 @@ class Controller:
                     finally:
                         self._logged_collectors.pop(address, None)
 
-                summary = therapy.summarize_logged_data(all_chunks)
+                summary = therapy.summarize_logged_data(all_chunks, requested_signals=signals)
                 self.logged_data[address] = {
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "at_iso": _now_iso(),
@@ -870,11 +879,13 @@ class Controller:
                     "summary": summary,
                 }
                 log.info(
-                    "Fetched %d logged-data chunks (%d respiratory events) for %s.",
+                    "Fetched %d logged-data chunks (respiratory events: %s) for %s.",
                     summary["chunk_count"],
                     summary["respiratory_events"],
                     address,
                 )
+                if not summary["complete"]:
+                    log.warning("History download has unconfirmed completion for %s: %s", address, summary["missing_completion_signals"])
         except Exception:
             await self._release(address)
             raise
