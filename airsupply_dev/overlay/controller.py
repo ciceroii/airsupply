@@ -22,7 +22,7 @@ import time
 
 from dbus_next import DBusError
 
-from . import hass, mqtt, store, therapy
+from . import hass, mqtt, nightly, store, therapy
 from .bluez import adapter, agent, spp
 
 log = logging.getLogger("airsupply")
@@ -46,6 +46,8 @@ LOG_LINES = 300
 # current rather than about resolution -- and every read is a window in which
 # ResMed's own app cannot have the machine.
 READ_EVERY = int(os.environ.get("AIRSUPPLY_READ_EVERY") or 900)
+AUTO_HISTORY = os.environ.get("AIRSUPPLY_AUTO_HISTORY", "false").lower() == "true"
+AUTO_HISTORY_RETRY = 3600
 
 REFRESH_SCAN_SECONDS = 8
 
@@ -175,7 +177,15 @@ class Controller:
         self.released = set()
 
         self.publisher = mqtt.Publisher(version, on_command=self.handle_mqtt_command)
-        self.logged_data = {}
+        self.nightly_archive = nightly.Archive()
+        try:
+            self.history_zone = nightly.zone()
+        except Exception:
+            log.warning("Invalid history timezone; using UTC. Set a valid IANA zone in app options.")
+            self.history_zone = nightly.zone("UTC")
+        self._auto_history_attempts = {}
+        self.logged_data = {a: self.nightly_archive.latest(a) for a in store.machines()
+                            if self.nightly_archive.latest(a) is not None}
         self.history = {}
         self.streams = {}
         self.phone_uploads = {}
@@ -253,9 +263,46 @@ class Controller:
                     continue
                 try:
                     await self._spawn("read", lambda a=address: self._read(a))
+                    # Never start another operation if the read failed, the machine
+                    # was released, streaming is active, or therapy is in progress.
+                    if (AUTO_HISTORY and not self.error and not self.busy and
+                            address not in self.released and not self.streams.get(address, {}).get("active")):
+                        last_use = nightly.standby_last_use(self.readings.get(address))
+                        if self._history_due(address, last_use):
+                            self._auto_history_attempts[address] = time.monotonic()
+                            await self._spawn("auto_history", lambda a=address, u=last_use: self._sync_history(
+                                a, therapy.recent_history_start(), therapy.NIGHTLY_SIGNALS, last_use=u))
                 except Busy:
                     break
             await asyncio.sleep(READ_EVERY)
+
+    def _history_due(self, address, last_use):
+        if not last_use:
+            return False
+        if last_use == self.nightly_archive.last_use(address):
+            # Finish a morning's provisional local-noon window once it closes,
+            # even if the user has not used the device again since waking.
+            rows = self.nightly_archive.rows(address)
+            latest = rows[-1] if rows else {}
+            end = nightly.stamp(latest.get("window_end"))
+            if not latest.get("provisional") or not end or end > datetime.datetime.now(datetime.timezone.utc):
+                return False
+        attempt = self._auto_history_attempts.get(address)
+        return attempt is None or time.monotonic() - attempt >= AUTO_HISTORY_RETRY
+
+    def _record_history(self, address, logged, last_use=None):
+        saved = self.nightly_archive.update(address, logged, self.history_zone, last_use)
+        # Even when persistence fails, expose the current capture as provisional
+        # without overwriting the last durable, known-good archive.
+        rows = self.nightly_archive.rows(address)
+        if not saved:
+            current = nightly.summarize(logged, self.history_zone)
+            by_day = {r["night_date"]: r for r in rows}
+            for item in current:
+                if item["usage_seconds"] is not None and item["night_date"] not in by_day:
+                    by_day[item["night_date"]] = item
+            rows = [by_day[d] for d in sorted(by_day)]
+        self.logged_data[address] = {**logged, "nightly": rows, "archive_saved": saved}
 
     # --- state -------------------------------------------------------------
 
@@ -438,6 +485,14 @@ class Controller:
         reading = self.readings.get(address) or {}
         logged = self.logged_data.get(address) or {}
         stream = self.streams.get(address) or {}
+        summary = dict(logged.get("summary") or {})
+        rows = logged.get("nightly") or []
+        if rows:
+            last = rows[-1]
+            summary.update({"nightly_date": last["night_date"],
+                            "nightly_provisional": "provisional" if last["provisional"] else "closed",
+                            "nightly_usage_hours": round(last["usage_seconds"] / 3600, 3) if last["usage_seconds"] is not None else None,
+                            "nightly_recorded_events": last["recorded_event_count"]})
         is_connected = (address in self.sessions) if connected is None else bool(connected)
         self.publisher.publish(
             address,
@@ -446,7 +501,7 @@ class Controller:
             reading.get("results"),
             reading.get("at_iso"),
             is_connected,
-            logged_summary=logged.get("summary"),
+            logged_summary=summary,
             live_sample=stream.get("latest") if stream.get("active") else None,
             streaming=bool(stream.get("active")) if address in self.streams else None,
         )
@@ -490,14 +545,14 @@ class Controller:
         if isinstance(chunks, list) and chunks:
             signals = list(payload.get("signals") or therapy.NIGHTLY_SIGNALS)
             summary = therapy.summarize_logged_data(chunks, requested_signals=signals)
-            self.logged_data[address] = {
+            self._record_history(address, {
                 "at": at_local,
                 "at_iso": at_iso,
                 "from_iso": str(payload.get("from_iso") or therapy.TIME_EPOCH),
                 "signals": signals,
                 "chunks": chunks,
                 "summary": summary,
-            }
+            })
 
         live_sample = payload.get("live_sample")
         streaming = payload.get("streaming")
@@ -825,32 +880,34 @@ class Controller:
                 st["_last_mqtt"] = now
                 self._publish(address)
 
-    async def _sync_history(self, address, from_iso, signals):
+    async def _sync_history(self, address, from_iso, signals, last_use=None):
         held = await self._held(address)
         try:
             async with held.lock:
-                # 1. GetHistory
-                try:
-                    hist = await asyncio.wait_for(
-                        held.session.get_history(from_iso), READ_TIMEOUT
-                    )
-                    self.history[address] = {
-                        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        "at_iso": _now_iso(),
-                        "from_iso": from_iso,
-                        "ok": True,
-                        "value": hist,
-                    }
-                    log.info("Fetched setting history for %s.", address)
-                except Exception as err:  # noqa: BLE001
-                    self.history[address] = {
-                        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                        "at_iso": _now_iso(),
-                        "from_iso": from_iso,
-                        "ok": False,
-                        "error": str(err),
-                    }
-                    log.warning("GetHistory failed for %s: %s", address, err)
+                # Automatic collection skips the separate, unsupported settings-history request.
+                if last_use is None:
+                    # 1. GetHistory
+                    try:
+                        hist = await asyncio.wait_for(
+                            held.session.get_history(from_iso), READ_TIMEOUT
+                        )
+                        self.history[address] = {
+                            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "at_iso": _now_iso(),
+                            "from_iso": from_iso,
+                            "ok": True,
+                            "value": hist,
+                        }
+                        log.info("Fetched setting history for %s.", address)
+                    except Exception as err:  # noqa: BLE001
+                        self.history[address] = {
+                            "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            "at_iso": _now_iso(),
+                            "from_iso": from_iso,
+                            "ok": False,
+                            "error": str(err),
+                        }
+                        log.warning("GetHistory failed for %s: %s", address, err)
 
                 # 2. GetLoggedData in batches of <= MAX_SIGNALS_PER_REQUEST
                 all_chunks = []
@@ -870,14 +927,14 @@ class Controller:
                         self._logged_collectors.pop(address, None)
 
                 summary = therapy.summarize_logged_data(all_chunks, requested_signals=signals)
-                self.logged_data[address] = {
+                self._record_history(address, {
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "at_iso": _now_iso(),
                     "from_iso": from_iso,
                     "signals": list(signals),
                     "chunks": all_chunks,
                     "summary": summary,
-                }
+                }, last_use)
                 log.info(
                     "Fetched %d logged-data chunks (respiratory events: %s) for %s.",
                     summary["chunk_count"],
@@ -946,6 +1003,7 @@ class Controller:
             store.forget(gone)
             self.readings.pop(gone, None)
             self.logged_data.pop(gone, None)
+            self.nightly_archive.forget(gone)
             self.history.pop(gone, None)
             self.streams.pop(gone, None)
             self.phone_uploads.pop(gone, None)

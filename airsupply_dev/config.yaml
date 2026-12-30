@@ -1,5 +1,5 @@
 name: AirSupply Development
-version: "0.9.0-dev.1"
+version: "0.9.0-dev.2"
 slug: airsupply_dev
 description: Isolated read-only AirMini history development build; MQTT publishing off by default.
 url: https://github.com/ciceroii/airsupply/tree/ha-dev/airsupply_dev
@@ -28,7 +28,11 @@ options:
   log_level: info
   read_every_minutes: 15
   publish_mqtt: false
+  auto_history: true
+  history_timezone: Pacific/Auckland
 schema:
   log_level: list(debug|info|warning|error)
   read_every_minutes: int(5,1440)
   publish_mqtt: bool
+  auto_history: bool
+  history_timezone: str

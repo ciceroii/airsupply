@@ -1,3 +1,11 @@
+# 0.9.0-dev.2
+
+- Group recorded mask-on sessions and respiratory event markers by local morning date (noon-to-noon).
+- Store up to 366 nightly summaries and the most recent complete capture privately in the app data volume.
+- Automatically sync after a new standby-confirmed last-use timestamp, retry incomplete captures no more than hourly, and close provisional windows after noon.
+- Add a compact read-only `/api/nightly?limit=14` endpoint and opt-in MQTT nightly date, mask-on hours estimate, recorded events, and window status.
+- No validated AHI, pressure or leak units; no therapy-control commands.
+
 # 0.9.0-dev.1
 
 - Isolated manual-start development app with MQTT disabled by default.

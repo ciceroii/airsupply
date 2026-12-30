@@ -13,6 +13,11 @@ fi
 
 export AIRSUPPLY_LOG_LEVEL="$(bashio::config 'log_level')"
 export AIRSUPPLY_PORT=8099
+export AIRSUPPLY_AUTO_HISTORY=false
+if bashio::config.true 'auto_history'; then
+    export AIRSUPPLY_AUTO_HISTORY=true
+fi
+export AIRSUPPLY_HISTORY_TIMEZONE="$(bashio::config 'history_timezone')"
 export AIRSUPPLY_READ_EVERY="$(( $(bashio::config 'read_every_minutes') * 60 ))"
 
 # The broker, if there is one. `mqtt:want` means the Supervisor hands these

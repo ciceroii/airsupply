@@ -171,6 +171,25 @@ async def history(request):
     )
 
 
+
+async def nightly_history(request):
+    """Small read-only endpoint for recent persisted nightly summaries."""
+    ctl = request.app["ctl"]
+    address = (request.query.get("address") or ctl.selected or "").strip().upper()
+    if not address or not any(m["address"] == address for m in ctl.machines()):
+        return web.json_response({"error": "No machine selected or found"}, status=404, headers=NO_STORE)
+    try:
+        limit = int(request.query.get("limit", "14"))
+        if not 1 <= limit <= 366:
+            raise ValueError
+    except (TypeError, ValueError):
+        return web.json_response({"error": "limit must be 1–366"}, status=400, headers=NO_STORE)
+    archive = ctl.nightly_archive
+    rows = archive.rows(address)
+    last = archive.latest(address) or {}
+    return web.json_response({"nightly": rows[-limit:], "archived_night_count": len(rows),
+                              "last_successful_sync": last.get("at_iso"), "timezone": ctl.history_zone.key}, headers=NO_STORE)
+
 async def export_data(request):
     """Export logged waveforms and therapy data as EDF+ (OSCAR), CSV, or JSON."""
     ctl = request.app["ctl"]
@@ -339,6 +358,7 @@ def make_app(controller):
         web.post("/ui/action/{action}", ui_act),
         web.get("/api/state", state),
         web.get("/api/history", history),
+        web.get("/api/nightly", nightly_history),
         web.get("/api/export", export_data),
         web.get("/api/stream", stream),
         web.post("/api/pair-client/start", pair_client_start),

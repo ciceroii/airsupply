@@ -13,10 +13,10 @@ jobs:
       - name: Verify app overlay matches development source
         run: |
           set -eu
-          for module in controller export therapy views web; do
+          for module in controller entities export nightly therapy views web; do
             cmp "airsupply/src/airsupply/${module}.py" "airsupply_dev/overlay/${module}.py"
           done
-          for test in test_logged_wire_format test_export; do
+          for test in test_logged_wire_format test_export test_nightly; do
             cmp "airsupply/tests/${test}.py" "airsupply_dev/tests/${test}.py"
           done
       - name: Build and run tests in upstream runtime

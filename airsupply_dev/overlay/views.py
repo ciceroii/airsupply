@@ -775,6 +775,24 @@ def _render_history_panel(history, logged_data, address=None):
             rows.append({"label": "Peak pressure", "value": f'{summary["pressure_max"]} cmH2O'})
         parts.append('<div class="subhead">Nightly logged data</div>')
         parts.append(_render_rows(rows))
+        nightly_rows = logged_data.get("nightly") or []
+        if nightly_rows:
+            parts.append('<div class="subhead">Nightly recorded history</div>')
+            parts.append('<p class="note">Night date is local morning (noon-to-noon). Mask-on duration is an estimate from paired records. Event counts are not AHI. Raw pressure/leak units are unverified.</p>')
+            if logged_data.get("archive_saved") is False:
+                parts.append('<p class="note">Latest capture was not saved to the archive; retained rows may be older.</p>')
+            for night in reversed(nightly_rows[-14:]):
+                seconds = night.get("usage_seconds")
+                hours, mins = divmod(round(seconds / 60), 60) if seconds is not None else (None, None)
+                values = [{"label": "Mask-on duration (estimated)", "value": f"{hours} h {mins:02d} min" if hours is not None else "Unknown"},
+                          {"label": "Recorded respiratory events", "value": night["recorded_event_count"] if night.get("recorded_event_count") is not None else "Unknown"},
+                          {"label": "Mask-on sessions", "value": night["session_count"]}]
+                for name in ("leak", "pressure"):
+                    raw = night.get(name + "_raw")
+                    if raw:
+                        values.append({"label": f"{name.title()} raw mean / p95", "value": f'{raw["mean"]} / {raw["p95"]}'})
+                status = " (provisional)" if night.get("provisional") else ""
+                parts.append(f'<details><summary>{_e(night["night_date"] + status)}</summary>{_render_rows(values)}</details>')
 
     nested = therapy.has_nested_logged_data((logged_data or {}).get("chunks"))
     if nested:
