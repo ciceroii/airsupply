@@ -4,11 +4,14 @@ Night labels use the local morning date (noon to noon). Usage is estimated
 from matched mask-on/off records, not a validated machine usage report. Raw
 pressure/leak scales remain unverified; no AHI is calculated.
 """
+from bisect import bisect_right
+from contextlib import closing
 import datetime as dt
 import json
 import logging
 import math
 import os
+import sqlite3
 import tempfile
 from zoneinfo import ZoneInfo
 
@@ -21,7 +24,8 @@ RESP = "TherapyEvents-RespiratoryEvent"
 LEAK = "TherapyOneMinutePeriodic-Leak"
 PRESSURE = "TherapyOneMinutePeriodic-InspiratoryPressure"
 ARCHIVE_PATH = "/data/airsupply-history.json"
-MAX_NIGHTS = 366
+PAGE_SIZE = 366
+DETAIL_PAGE_SIZE = 10000
 
 
 def zone(name=None):
@@ -126,8 +130,10 @@ def summarize(logged, tz):
                 target["paired_mask_on_seconds"] += seconds
                 target["session_count"] += 1
             day += dt.timedelta(days=1)
+    starts = [start for start, _ in sessions]
     def during_session(when):
-        return any(start <= when <= end for start, end in sessions)
+        i = bisect_right(starts, when) - 1
+        return i >= 0 and when <= sessions[i][1]
     if RESP in complete:
         for when, kind in _events(chunks, RESP):
             # Count each observed terminal/canonical apnea/hypopnea marker once.
@@ -179,8 +185,78 @@ def standby_last_use(reading):
     return time.isoformat() if time else None
 
 
+class DetailArchive:
+    """Durable deduplicated timestamps and raw values, separate from pairing data."""
+
+    def __init__(self, path):
+        self.path = path
+        # A private file at creation, before SQLite opens it; journaling is transactional.
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        os.close(fd)
+        os.chmod(path, 0o600)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS samples (
+                machine TEXT NOT NULL, signal TEXT NOT NULL, timestamp TEXT NOT NULL,
+                value REAL NOT NULL, PRIMARY KEY(machine, signal, timestamp)
+            ) WITHOUT ROWID""")
+            db.execute("""CREATE TABLE IF NOT EXISTS events (
+                machine TEXT NOT NULL, signal TEXT NOT NULL, timestamp TEXT NOT NULL,
+                kind TEXT NOT NULL, PRIMARY KEY(machine, signal, timestamp, kind)
+            ) WITHOUT ROWID""")
+
+    def insert(self, address, logged):
+        chunks = logged.get("chunks") or []
+        if not set(therapy.NIGHTLY_SIGNALS) <= therapy.completed_signals(chunks):
+            return False
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for signal in (LEAK, PRESSURE):
+                db.executemany("INSERT OR IGNORE INTO samples VALUES (?,?,?,?)",
+                    ((address, signal, when.isoformat(timespec="microseconds"), value)
+                     for when, value in _samples(chunks, signal)))
+            for signal in (STATUS, RESP, "SystemActivityEvents-FrequentActivityEvent"):
+                db.executemany("INSERT OR IGNORE INTO events VALUES (?,?,?,?)",
+                    ((address, signal, when.isoformat(timespec="microseconds"), kind)
+                     for when, kind in _events(chunks, signal)))
+        return True
+
+    def coverage(self, address):
+        result = {}
+        with closing(sqlite3.connect(self.path)) as db:
+            for table in ("samples", "events"):
+                for signal, count, earliest, latest in db.execute(
+                    f"SELECT signal, COUNT(*), MIN(timestamp), MAX(timestamp) FROM {table} WHERE machine=? GROUP BY signal",
+                    (address,)):
+                    result[signal] = {"count": count, "first": earliest, "last": latest}
+        return result
+
+    def page(self, address, signal, start, end, limit, offset):
+        if signal not in therapy.NIGHTLY_SIGNALS:
+            raise ValueError("Unknown archived signal")
+        if not 1 <= limit <= DETAIL_PAGE_SIZE or offset < 0:
+            raise ValueError("Invalid detail page size or offset")
+        table, field = ("samples", "value") if signal in (LEAK, PRESSURE) else ("events", "kind")
+        with closing(sqlite3.connect(self.path)) as db:
+            query = f"SELECT timestamp, {field} FROM {table} WHERE machine=? AND signal=?"
+            args = [address, signal]
+            for comparator, value in ((">=", start), ("<", end)):
+                if value:
+                    parsed = stamp(value)
+                    if parsed is None:
+                        raise ValueError("Invalid detail timestamp")
+                    query += f" AND timestamp {comparator} ?"
+                    args.append(parsed.isoformat(timespec="microseconds"))
+            rows = db.execute(query + f" ORDER BY timestamp, {field} LIMIT ? OFFSET ?", (*args, limit+1, offset)).fetchall()
+        return {"signal": signal, "records": [{"timestamp": t, field: v} for t, v in rows[:limit]],
+                "next_offset": offset+limit if len(rows) > limit else None}
+
+    def forget(self, address):
+        with closing(sqlite3.connect(self.path)) as db, db:
+            for table in ("samples", "events"):
+                db.execute(f"DELETE FROM {table} WHERE machine=?", (address,))
+
+
 class Archive:
-    """Latest complete raw capture + up to 366 nightly rows per machine.
+    """Latest complete raw capture and uncapped nightly rows per machine.
 
     Separate from the pairing store. Atomic writes with mode 0600; never logs
     measurements or keys, and incomplete downloads cannot replace good data.
@@ -190,14 +266,30 @@ class Archive:
         try:
             with open(self.path, encoding="utf-8") as handle:
                 data = json.load(handle)
-            self.machines = data.get("machines", {}) if isinstance(data, dict) else {}
-            if not isinstance(self.machines, dict):
-                self.machines = {}
+            if not isinstance(data, dict) or not isinstance(data.get("machines"), dict):
+                raise ValueError("Invalid private archive")
+            self.machines = data["machines"]
+            if any(not isinstance(record, dict) for record in self.machines.values()):
+                raise ValueError("Invalid private archive record")
         except FileNotFoundError:
             self.machines = {}
         except (OSError, ValueError):
             LOG.warning("Could not read the private nightly history archive")
             self.machines = {}
+            self.read_failed = True
+        # Do not silently replace an unreadable archive; retry after operator repair.
+        self.read_failed = getattr(self, "read_failed", False)
+        self.details = None
+        try:
+            self.details = DetailArchive(os.path.splitext(self.path)[0] + ".sqlite3")
+            # Idempotently migrate the latest v1 capture before any newer raw
+            # download can replace it. Existing JSON summaries remain untouched.
+            for address, record in self.machines.items():
+                if record.get("latest"):
+                    self.details.insert(address, record["latest"])
+        except (OSError, sqlite3.Error, ValueError):
+            self.details = None
+            LOG.warning("Could not open or migrate private detailed history database")
 
     def _save(self):
         directory = os.path.dirname(self.path) or "."
@@ -216,7 +308,11 @@ class Archive:
         return sorted(self.machines.get(address, {}).get("nights", {}).values(), key=lambda r: r["night_date"])
 
     def latest(self, address):
-        return self.machines.get(address, {}).get("latest")
+        latest = self.machines.get(address, {}).get("latest")
+        return {**latest, "nightly": self.rows(address)} if latest else None
+
+    def coverage(self, address):
+        return self.details.coverage(address) if self.details is not None else None
 
     def last_use(self, address):
         return self.machines.get(address, {}).get("last_use")
@@ -224,7 +320,7 @@ class Archive:
     def update(self, address, logged, tz, last_use=None):
         # Only retain all-five-signal, complete captures. Never replace a newer
         # successful capture or a complete night with an incomplete one.
-        if not set(therapy.NIGHTLY_SIGNALS) <= therapy.completed_signals(logged.get("chunks") or []):
+        if self.read_failed or self.details is None or not set(therapy.NIGHTLY_SIGNALS) <= therapy.completed_signals(logged.get("chunks") or []):
             return False
         record = self.machines.get(address, {})
         previous = record.get("latest") or {}
@@ -237,12 +333,18 @@ class Archive:
                 continue
             key = row["night_date"]
             existing = rows.get(key)
-            if existing and not existing.get("provisional") and row.get("provisional"):
+            if existing and not existing.get("provisional"):
                 continue
             rows[key] = row
-        rows = dict(sorted(rows.items())[-MAX_NIGHTS:])
-        # Keep only one recent complete raw export; no unbounded waveform archive.
-        snapshot = {**logged, "nightly": list(rows.values())}
+        rows = dict(sorted(rows.items()))
+        # Persist all raw timestamped records before replacing latest JSON.
+        try:
+            if not self.details.insert(address, logged):
+                return False
+        except (OSError, sqlite3.Error, ValueError):
+            LOG.warning("Could not persist detailed history; retaining previous raw capture")
+            return False
+        snapshot = {k: v for k, v in logged.items() if k != "nightly"}
         record = {"latest": snapshot, "nights": rows, "last_use": last_use or record.get("last_use")}
         old = self.machines.get(address)
         self.machines[address] = record
@@ -258,6 +360,11 @@ class Archive:
         return True
 
     def forget(self, address):
+        if self.details is not None:
+            try:
+                self.details.forget(address)
+            except (OSError, sqlite3.Error):
+                LOG.warning("Could not remove machine from private detail database")
         if address in self.machines:
             self.machines.pop(address)
             try:

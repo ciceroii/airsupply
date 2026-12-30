@@ -1,5 +1,6 @@
 """Synthetic nightly/session, persistence and automatic sync regressions."""
 import datetime as dt
+import json
 import os
 import tempfile
 import unittest
@@ -110,6 +111,64 @@ class NightlyTests(unittest.TestCase):
             a.forget("synthetic-machine")
             self.assertIsNone(nightly.Archive(path).latest("synthetic-machine"))
 
+    def test_v1_migration_and_idempotent_detail_storage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "history.json")
+            old = capture()
+            day = nightly.summarize(old, TZ)[0]
+            with open(path, "w") as handle:
+                json.dump({"version": 1, "machines": {"synthetic": {"latest": old,
+                    "nights": {day["night_date"]: day}, "last_use": "retained"}}}, handle)
+            a = nightly.Archive(path)
+            self.assertEqual("retained", a.last_use("synthetic"))
+            self.assertEqual(3, a.coverage("synthetic")[LEAK]["count"])
+            self.assertEqual(3, nightly.Archive(path).coverage("synthetic")[LEAK]["count"])
+            self.assertEqual(0o600, os.stat(a.details.path).st_mode & 0o777)
+            self.assertTrue(a.update("synthetic", old, TZ))
+            self.assertEqual(3, a.coverage("synthetic")[PRESSURE]["count"])
+            self.assertFalse(a.update("synthetic", capture(complete=False), TZ))
+            self.assertEqual(3, a.coverage("synthetic")[PRESSURE]["count"])
+            first = a.details.page("synthetic", PRESSURE, None, None, 2, 0)
+            self.assertEqual(2, len(first["records"]))
+            self.assertEqual(2, first["next_offset"])
+            nxt = a.details.page("synthetic", PRESSURE, None, None, 2, first["next_offset"])
+            self.assertEqual(10, nxt["records"][0]["value"])
+            self.assertIsNone(nxt["next_offset"])
+            filtered = a.details.page("synthetic", PRESSURE, "2026-01-02T22:01:00+13:00",
+                                      "2026-01-02T22:02:00+13:00", 10, 0)
+            self.assertEqual([9], [r["value"] for r in filtered["records"]])
+            self.assertEqual({}, a.coverage("different-machine"))
+            a.forget("synthetic")
+            self.assertEqual({}, a.coverage("synthetic"))
+
+    def test_over_year_and_old_detail_remains_after_rolling_capture(self):
+        start = dt.datetime(2024, 1, 1, 22, tzinfo=TZ)
+        status = []
+        for i in range(400):
+            on = start + dt.timedelta(days=i)
+            status.extend([ev("MaskOn", on.isoformat()), ev("MaskOff", (on+dt.timedelta(hours=6)).isoformat())])
+        old = capture(status=status, respiratory=[], since="2023-12-31T00:00:00+13:00", at="2025-02-08T13:00:00+13:00")
+        old["chunks"][0]["params"]["data"][2] = samples(LEAK, start.isoformat(), [1, 2, 3])
+        with tempfile.TemporaryDirectory() as tmp:
+            a = nightly.Archive(os.path.join(tmp,"history.json"))
+            self.assertTrue(a.update("synthetic", old, TZ))
+            self.assertEqual(400, len(a.rows("synthetic")))
+            self.assertTrue(a.update("synthetic", capture(), TZ))
+            a = nightly.Archive(a.path)
+            self.assertEqual(401, len(a.rows("synthetic")))
+            self.assertEqual(6, a.coverage("synthetic")[LEAK]["count"])
+            self.assertEqual("2024-01-02", a.rows("synthetic")[0]["night_date"])
+
+    def test_invalid_archive_not_replaced(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "history.json")
+            with open(path, "w") as handle:
+                handle.write("invalid history")
+            a = nightly.Archive(path)
+            self.assertFalse(a.update("synthetic", capture(), TZ))
+            with open(path) as handle:
+                self.assertEqual("invalid history", handle.read())
+
     def test_only_fresh_standby_read_with_last_use_can_trigger_sync(self):
         reading = {"results": {"Settings": {"ok": True, "value": {"FGState": "Standby"}}, "MachineMetrics": {"ok": True, "value": {"MachineMetrics": {"LastTherapyUseDateTime": "2026-01-03T06:00:00+13:00"}}}}}
         self.assertEqual("2026-01-02T17:00:00+00:00", nightly.standby_last_use(reading))
@@ -127,6 +186,15 @@ class NightlyTests(unittest.TestCase):
         self.assertEqual(8, doc["nightly_usage_hours"])
         self.assertEqual(1, doc["nightly_recorded_events"])
         self.assertNotIn("ahi", doc)
+
+    def test_long_history_timeout_is_bounded(self):
+        from test_export import _ensure_dbus_next
+        _ensure_dbus_next()
+        from airsupply import controller
+        now = dt.datetime(2026,12,31, tzinfo=dt.timezone.utc)
+        self.assertEqual(30, controller.logged_data_timeout("2026-12-24T00:00:00Z", now))
+        self.assertGreater(controller.logged_data_timeout("2026-07-01T00:00:00Z", now), 90)
+        self.assertEqual(600, controller.logged_data_timeout("2008-01-01T00:00:00Z", now))
 
     def test_auto_history_watermark_and_retry_throttle(self):
         from test_export import _ensure_dbus_next

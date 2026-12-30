@@ -1,3 +1,7 @@
+## 0.9.0-dev.3
+
+- Retain nightly summaries indefinitely, migrate previous raw capture into private deduplicated SQLite history, page historical samples/events, and scale long-download deadlines.
+
 # 0.9.0-dev.2
 
 - Group recorded mask-on sessions and respiratory event markers by local morning date (noon-to-noon).

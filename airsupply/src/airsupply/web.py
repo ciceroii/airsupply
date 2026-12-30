@@ -11,10 +11,11 @@ import json
 import logging
 import os
 import pathlib
+import sqlite3
 
 from aiohttp import web
 
-from . import api, export, store, views
+from . import api, export, nightly, store, views
 from .controller import Busy
 
 log = logging.getLogger("airsupply.web")
@@ -180,15 +181,46 @@ async def nightly_history(request):
         return web.json_response({"error": "No machine selected or found"}, status=404, headers=NO_STORE)
     try:
         limit = int(request.query.get("limit", "14"))
-        if not 1 <= limit <= 366:
+        offset = int(request.query.get("offset", "0"))
+        if not 1 <= limit <= nightly.PAGE_SIZE or offset < 0:
             raise ValueError
     except (TypeError, ValueError):
-        return web.json_response({"error": "limit must be 1–366"}, status=400, headers=NO_STORE)
+        return web.json_response({"error": "limit must be 1–366, offset must be nonnegative"}, status=400, headers=NO_STORE)
     archive = ctl.nightly_archive
     rows = archive.rows(address)
+    end = max(0, len(rows) - offset)
+    start = max(0, end - limit)
     last = archive.latest(address) or {}
-    return web.json_response({"nightly": rows[-limit:], "archived_night_count": len(rows),
+    try:
+        coverage = archive.coverage(address)
+    except (OSError, sqlite3.Error):
+        coverage = None
+    return web.json_response({"nightly": rows[start:end], "archived_night_count": len(rows),
+                              "next_offset": offset + limit if start else None,
+                              "first_night": rows[0]["night_date"] if rows else None,
+                              "last_night": rows[-1]["night_date"] if rows else None,
+                              "detail_coverage": coverage,
                               "last_successful_sync": last.get("at_iso"), "timezone": ctl.history_zone.key}, headers=NO_STORE)
+
+
+async def archived_detail(request):
+    """Page raw, unit-unverified timestamped records through private ingress."""
+    ctl = request.app["ctl"]
+    address = (request.query.get("address") or ctl.selected or "").strip().upper()
+    if not address or not any(m["address"] == address for m in ctl.machines()):
+        return web.json_response({"error": "No machine selected or found"}, status=404, headers=NO_STORE)
+    details = ctl.nightly_archive.details
+    if details is None:
+        return web.json_response({"error": "Detailed archive unavailable"}, status=503, headers=NO_STORE)
+    try:
+        result = details.page(address, request.query.get("signal"), request.query.get("start"),
+                              request.query.get("end"), int(request.query.get("limit", "1000")),
+                              int(request.query.get("offset", "0")))
+    except (TypeError, ValueError) as err:
+        return web.json_response({"error": str(err)}, status=400, headers=NO_STORE)
+    except (OSError, sqlite3.Error):
+        return web.json_response({"error": "Detailed archive unavailable"}, status=503, headers=NO_STORE)
+    return web.json_response(result, headers=NO_STORE)
 
 async def export_data(request):
     """Export logged waveforms and therapy data as EDF+ (OSCAR), CSV, or JSON."""
@@ -359,6 +391,7 @@ def make_app(controller):
         web.get("/api/state", state),
         web.get("/api/history", history),
         web.get("/api/nightly", nightly_history),
+        web.get("/api/archive/detail", archived_detail),
         web.get("/api/export", export_data),
         web.get("/api/stream", stream),
         web.post("/api/pair-client/start", pair_client_start),

@@ -32,6 +32,18 @@ HANDSHAKE_TIMEOUT = 60
 READ_TIMEOUT = 30
 LOGGED_DATA_IDLE_TIMEOUT = 2.0
 LOGGED_DATA_TOTAL_TIMEOUT = 30.0
+LOGGED_DATA_MAX_TIMEOUT = 600.0
+
+
+def logged_data_timeout(from_iso, now=None):
+    """Bound long historical pulls without changing the normal seven-day timeout."""
+    start = therapy.parse_timestamp(from_iso)
+    if start is None:
+        return LOGGED_DATA_TOTAL_TIMEOUT
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    days = max(0, (now - start.astimezone(datetime.timezone.utc)).total_seconds() / 86400)
+    return min(LOGGED_DATA_MAX_TIMEOUT, LOGGED_DATA_TOTAL_TIMEOUT + max(0, days - 7) * 0.5)
+
 STREAM_MQTT_INTERVAL = 1.0
 STREAM_HISTORY_SAMPLES = 200
 LOG_LINES = 300
@@ -920,7 +932,7 @@ class Controller:
                         )
                         chunks = await collector.wait(
                             idle=LOGGED_DATA_IDLE_TIMEOUT,
-                            total=LOGGED_DATA_TOTAL_TIMEOUT,
+                            total=logged_data_timeout(from_iso),
                         )
                         all_chunks.extend(chunks)
                     finally:

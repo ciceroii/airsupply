@@ -49,6 +49,8 @@ profile airsupply_dev flags=(attach_disconnected,mediate_deleted) {
   /usr/lib/libairmini* mr,
   /usr/lib/libairsupply.so mr,
   /usr/lib/libcrypto* mr,
+  /usr/lib/libsqlite3.so* mr,
+  /usr/lib/python3*/lib-dynload/_sqlite3*.so mr,
   /usr/share/** r,
   /etc/resolv.conf r,
   /etc/nsswitch.conf r,
